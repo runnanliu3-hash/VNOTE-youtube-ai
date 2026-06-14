@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+
+  "name": "VNOTE",
+
+  "version": "0.1.0",
+
+  "description": "AI YouTube Notes",
+
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "http://localhost:3000/*"
+  ],
+
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*"
+      ],
+
+      "js": [
+        "content.js"
+      ],
+
+      "css": [
+        "style.css"
+      ]
+    }
+  ]
+}
