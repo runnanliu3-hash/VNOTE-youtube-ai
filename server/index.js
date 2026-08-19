@@ -1,5 +1,7 @@
 import "dotenv/config";
 import express from "express";
+import ytdl from "@distube/ytdl-core";
+import { YoutubeTranscript } from "youtube-transcript";
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
@@ -7,11 +9,15 @@ const port = Number(process.env.PORT || 3000);
 const siliconFlowApiKey = process.env.SILICONFLOW_API_KEY || "";
 const siliconFlowApiBase = (process.env.SILICONFLOW_API_BASE || "https://api.siliconflow.cn/v1").replace(/\/$/, "");
 const siliconFlowModel = process.env.SILICONFLOW_MODEL || "deepseek-ai/DeepSeek-V3.2";
+const siliconFlowAsrModel = process.env.SILICONFLOW_ASR_MODEL || "FunAudioLLM/SenseVoiceSmall";
 
 const allowedOrigins = parseList(process.env.VNOTE_ALLOWED_ORIGINS);
 const rateLimitWindowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 60 * 60 * 1000);
 const rateLimitMax = Number(process.env.RATE_LIMIT_MAX || 60);
+const maxTranscriptChars = Number(process.env.MAX_TRANSCRIPT_CHARS || 60000);
+const maxAudioBytes = Number(process.env.MAX_AUDIO_BYTES || 48 * 1024 * 1024);
 const buckets = new Map();
+const contextCache = new Map();
 
 app.disable("x-powered-by");
 app.use(cors);
@@ -25,7 +31,7 @@ app.get("/health", (_req, res) => {
 app.post("/summarize", async (req, res) => {
   try {
     const input = validateSummaryInput(req.body);
-    const context = buildVideoContext(input);
+    const context = await getVideoContext(input);
     const summary = await callSiliconFlow([
       {
         role: "system",
@@ -45,7 +51,7 @@ app.post("/summarize", async (req, res) => {
           "4. Important Quotes or notable moments if available",
           "",
           "Video context:",
-          context
+          context.contextText
         ]
           .filter(Boolean)
           .join("\n")
@@ -54,8 +60,8 @@ app.post("/summarize", async (req, res) => {
 
     res.json({
       summary,
-      sourceType: input.captionsText ? "extension-captions" : "page-context",
-      transcriptText: input.captionsText || input.description || ""
+      sourceType: context.sourceType,
+      transcriptText: context.transcriptText
     });
   } catch (error) {
     sendError(res, error);
@@ -65,6 +71,7 @@ app.post("/summarize", async (req, res) => {
 app.post("/ask", async (req, res) => {
   try {
     const input = validateAskInput(req.body);
+    const context = await getVideoContext(input);
     const answer = await callSiliconFlow([
       {
         role: "system",
@@ -81,7 +88,7 @@ app.post("/ask", async (req, res) => {
           input.summary || "No summary provided.",
           "",
           "Video transcript/context:",
-          input.transcriptText || input.description || "No transcript provided.",
+          context.contextText,
           "",
           `Question: ${input.question}`
         ]
@@ -92,7 +99,8 @@ app.post("/ask", async (req, res) => {
 
     res.json({
       answer,
-      sourceType: input.transcriptText ? "extension-captions" : "page-context"
+      sourceType: context.sourceType,
+      transcriptText: context.transcriptText
     });
   } catch (error) {
     sendError(res, error);
@@ -172,22 +180,26 @@ function rateLimit(req, res, next) {
 function validateSummaryInput(body) {
   const title = cleanText(body?.title, 500) || "YouTube video";
   const videoId = cleanText(body?.videoId, 128);
+  const videoUrl = normalizeYoutubeUrl(body?.url || body?.videoUrl, videoId);
   const description = cleanText(body?.description, 6000);
-  const captionsText = cleanText(body?.captionsText || body?.transcriptText, 60000);
+  const captionsText = cleanText(body?.captionsText || body?.transcriptText, maxTranscriptChars);
 
-  if (!captionsText && !description) {
-    throw httpError(400, "Provide captionsText, transcriptText, or description.");
+  if (!videoId && !videoUrl && !captionsText && !description) {
+    throw httpError(400, "Provide videoId, videoUrl, captionsText, transcriptText, or description.");
   }
 
-  return { title, videoId, description, captionsText };
+  return { title, videoId, videoUrl, description, captionsText };
 }
 
 function validateAskInput(body) {
+  const videoId = cleanText(body?.videoId, 128);
   const input = {
     title: cleanText(body?.title, 500) || "YouTube video",
-    videoId: cleanText(body?.videoId, 128),
+    videoId,
+    videoUrl: normalizeYoutubeUrl(body?.url || body?.videoUrl, videoId),
     description: cleanText(body?.description, 6000),
-    transcriptText: cleanText(body?.transcriptText || body?.captionsText, 60000),
+    transcriptText: cleanText(body?.transcriptText || body?.captionsText, maxTranscriptChars),
+    sourceType: normalizeSourceType(body?.sourceType),
     summary: cleanText(body?.summary, 12000),
     question: cleanText(body?.question, 1000)
   };
@@ -203,8 +215,144 @@ function validateAskInput(body) {
   return input;
 }
 
-function buildVideoContext(input) {
-  return [input.captionsText, input.description].filter(Boolean).join("\n\n");
+async function getVideoContext(input) {
+  const videoId = input.videoId || extractVideoId(input.videoUrl);
+  const cached = videoId ? contextCache.get(videoId) : null;
+  const pageCaptions = cleanText(input.captionsText || input.transcriptText, maxTranscriptChars);
+
+  if (pageCaptions) {
+    return cacheContext(videoId, {
+      sourceType: normalizeSourceType(input.sourceType) || "page_captions",
+      transcriptText: pageCaptions,
+      contextText: pageCaptions
+    });
+  }
+
+  if (cached?.transcriptText && cached.sourceType !== "page_context") {
+    return cached;
+  }
+
+  if (videoId) {
+    const transcriptText = await fetchTranscriptApi(videoId);
+
+    if (transcriptText) {
+      return cacheContext(videoId, {
+        sourceType: "transcript_api",
+        transcriptText,
+        contextText: transcriptText
+      });
+    }
+  }
+
+  if (videoId || input.videoUrl) {
+    const audioTranscript = await transcribeYoutubeAudio(input.videoUrl || videoIdToUrl(videoId));
+
+    if (audioTranscript) {
+      return cacheContext(videoId, {
+        sourceType: "audio_transcription",
+        transcriptText: audioTranscript,
+        contextText: audioTranscript
+      });
+    }
+  }
+
+  const pageContext = [
+    `Title: ${input.title || "YouTube video"}`,
+    input.description ? `Description: ${input.description}` : ""
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return cacheContext(videoId, {
+    sourceType: "page_context",
+    transcriptText: "",
+    contextText: pageContext || "Limited page context is available."
+  });
+}
+
+function cacheContext(videoId, context) {
+  if (videoId && context.contextText) {
+    contextCache.set(videoId, context);
+  }
+
+  return context;
+}
+
+async function fetchTranscriptApi(videoId) {
+  try {
+    const items = await YoutubeTranscript.fetchTranscript(videoId);
+    return cleanText(
+      items
+        .map((item) => item?.text || "")
+        .join(" "),
+      maxTranscriptChars
+    );
+  } catch (error) {
+    console.log("Transcript API unavailable:", safeLogMessage(error));
+    return "";
+  }
+}
+
+async function transcribeYoutubeAudio(videoUrl) {
+  if (!videoUrl) return "";
+
+  try {
+    const info = await ytdl.getInfo(videoUrl);
+    const format = ytdl.chooseFormat(info.formats, {
+      quality: "highestaudio",
+      filter: "audioonly"
+    });
+
+    if (!format?.url) return "";
+
+    const contentLength = Number(format.contentLength || 0);
+    if (contentLength && contentLength > maxAudioBytes) {
+      console.log(`Audio fallback skipped: file too large (${contentLength} bytes).`);
+      return "";
+    }
+
+    const response = await fetch(format.url);
+    if (!response.ok) return "";
+
+    const audio = await response.arrayBuffer();
+    if (!audio.byteLength || audio.byteLength > maxAudioBytes) {
+      console.log(`Audio fallback skipped: downloaded size ${audio.byteLength} bytes.`);
+      return "";
+    }
+
+    return transcribeAudioBuffer(audio, format.mimeType || "audio/mp4");
+  } catch (error) {
+    console.log("Audio transcription fallback unavailable:", safeLogMessage(error));
+    return "";
+  }
+}
+
+async function transcribeAudioBuffer(audio, mimeType) {
+  if (!siliconFlowApiKey) {
+    return "";
+  }
+
+  const form = new FormData();
+  const extension = mimeType.includes("webm") ? "webm" : "mp4";
+  form.append("file", new Blob([audio], { type: mimeType }), `youtube-audio.${extension}`);
+  form.append("model", siliconFlowAsrModel);
+
+  const response = await fetch(`${siliconFlowApiBase}/audio/transcriptions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${siliconFlowApiKey}`
+    },
+    body: form
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    console.log("SiliconFlow transcription failed:", response.status);
+    return "";
+  }
+
+  return cleanText(data?.text || "", maxTranscriptChars);
 }
 
 async function callSiliconFlow(messages) {
@@ -228,10 +376,8 @@ async function callSiliconFlow(messages) {
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    throw httpError(
-      response.status >= 500 ? 502 : response.status,
-      data?.error?.message || `SiliconFlow request failed with ${response.status}.`
-    );
+    console.log("SiliconFlow chat failed:", response.status, cleanText(data?.error?.message, 300));
+    throw httpError(response.status >= 500 ? 502 : 502, "AI service request failed.");
   }
 
   return data?.choices?.[0]?.message?.content?.trim() || "No AI response returned.";
@@ -254,6 +400,56 @@ function cleanText(value, maxLength) {
     .replace(/\u0000/g, "")
     .trim()
     .slice(0, maxLength);
+}
+
+function normalizeSourceType(value) {
+  const sourceType = cleanText(value, 80);
+  if (sourceType === "transcript") return "transcript_api";
+  if (sourceType === "extension-captions") return "page_captions";
+  if (sourceType === "page-context") return "page_context";
+
+  return ["page_captions", "transcript_api", "audio_transcription", "page_context"].includes(
+    sourceType
+  )
+    ? sourceType
+    : "";
+}
+
+function normalizeYoutubeUrl(value, videoId = "") {
+  const raw = cleanText(value, 1000);
+  if (raw) {
+    try {
+      const url = new URL(raw);
+      if (["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"].includes(url.hostname)) {
+        return url.toString();
+      }
+    } catch {
+      return "";
+    }
+  }
+
+  return videoId ? videoIdToUrl(videoId) : "";
+}
+
+function videoIdToUrl(videoId) {
+  const cleanId = cleanText(videoId, 128);
+  return /^[A-Za-z0-9_-]{6,20}$/.test(cleanId)
+    ? `https://www.youtube.com/watch?v=${cleanId}`
+    : "";
+}
+
+function extractVideoId(videoUrl) {
+  try {
+    const url = new URL(videoUrl);
+    if (url.hostname === "youtu.be") return cleanText(url.pathname.slice(1), 128);
+    return cleanText(url.searchParams.get("v"), 128);
+  } catch {
+    return "";
+  }
+}
+
+function safeLogMessage(error) {
+  return cleanText(error?.message || "unavailable", 300);
 }
 
 function parseList(value) {

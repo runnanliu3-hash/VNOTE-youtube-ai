@@ -1,5 +1,8 @@
+const VNOTE_API_BASE = String(globalThis.VNOTE_CONFIG?.apiBaseUrl || "").replace(/\/$/, "");
+
 const videoContext = {
   videoId: "",
+  videoUrl: "",
   title: "",
   description: "",
   transcriptText: "",
@@ -36,26 +39,54 @@ function compactText(value, maxLength = 45000) {
 
 function sourceStatus(sourceType, warning) {
   if (
-    sourceType === "transcript" ||
     sourceType === "page_captions" ||
+    sourceType === "transcript_api" ||
     sourceType === "audio_transcription"
   ) {
-    return "Based on video transcript.";
+    const labels = {
+      page_captions: "Using YouTube page captions.",
+      transcript_api: "Using YouTube transcript.",
+      audio_transcription: "Using audio transcription.",
+    };
+
+    return labels[sourceType];
   }
 
   if (sourceType === "page_context") {
-    return "Transcript unavailable. Using page context instead.";
+    return "Limited context — transcript unavailable.";
   }
 
-  return warning || "Transcript unavailable. Using page context instead.";
+  return warning || "Limited context — transcript unavailable.";
 }
 
 function friendlyErrorMessage(err) {
   if (err?.message === "Failed to fetch") {
-    return "Unable to connect to VNOTE server.<br>Please make sure the local server is running at http://localhost:3000.";
+    return "Unable to connect to the VNOTE cloud API. Please try again in a moment.";
   }
 
   return `Something went wrong: ${escapeHtml(err?.message || "Unknown error")}`;
+}
+
+async function callVnoteApi(path, payload) {
+  if (!VNOTE_API_BASE) {
+    throw new Error("VNOTE API endpoint is not configured.");
+  }
+
+  const response = await fetch(`${VNOTE_API_BASE}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data.error || `VNOTE API request failed: ${response.status}`);
+  }
+
+  return data;
 }
 
 function extractJsonObject(text, marker) {
@@ -201,6 +232,7 @@ function getVideoInfo() {
   return {
     title: compactText(title, 500),
     videoId,
+    videoUrl: window.location.href,
     description: compactText(description, 6000),
   };
 }
@@ -284,23 +316,17 @@ function attachAskHandler() {
     askAnswer.innerHTML = "Thinking...";
 
     try {
-      const response = await fetch("http://localhost:3000/ask", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          videoId: videoContext.videoId,
-          title: videoContext.title,
-          description: videoContext.description,
-          transcriptText: videoContext.transcriptText,
-          sourceType: videoContext.sourceType,
-          summary: videoContext.lastSummary,
-          question,
-        }),
+      const data = await callVnoteApi("/ask", {
+        videoId: videoContext.videoId,
+        videoUrl: videoContext.videoUrl,
+        title: videoContext.title,
+        description: videoContext.description,
+        transcriptText: videoContext.transcriptText,
+        sourceType: videoContext.sourceType,
+        summary: videoContext.lastSummary,
+        question,
       });
 
-      const data = await response.json();
       const answer = data.answer || data.error || "No answer returned.";
       const status = sourceStatus(data.sourceType, data.warning);
 
@@ -389,24 +415,19 @@ function createVnoteUI() {
 
       try {
         const context = await getCurrentVideoContext({ refreshCaptions: true });
-        const response = await fetch("http://localhost:3000/summarize", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            title: context.title,
-            videoId: context.videoId,
-            description: context.description,
-            captionsText: context.captionsText,
-          }),
+        const data = await callVnoteApi("/summarize", {
+          title: context.title,
+          videoId: context.videoId,
+          videoUrl: context.videoUrl,
+          description: context.description,
+          captionsText: context.captionsText,
         });
 
-        const data = await response.json();
         const summary = data.summary || data.error || "No summary returned.";
         const status = sourceStatus(data.sourceType, data.warning);
 
         videoContext.videoId = context.videoId;
+        videoContext.videoUrl = context.videoUrl;
         videoContext.title = context.title;
         videoContext.description = context.description;
         videoContext.transcriptText = data.transcriptText || context.captionsText || "";
