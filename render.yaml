@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: vnote-api
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SILICONFLOW_API_KEY
+        sync: false
+      - key: SILICONFLOW_API_BASE
+        value: https://api.siliconflow.cn/v1
+      - key: SILICONFLOW_MODEL
+        value: deepseek-ai/DeepSeek-V3.2
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "3600000"
+      - key: RATE_LIMIT_MAX
+        value: "60"
+      - key: JSON_BODY_LIMIT
+        value: 512kb
