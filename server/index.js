@@ -41,8 +41,11 @@ app.post("/summarize", async (req, res) => {
           [
             "You are VNOTE, an AI assistant for YouTube videos.",
             "Summarize only from the provided transcript. Do not invent facts.",
+            "Always write the entire summary in English, regardless of the video's language, title, transcript language, or user interface language.",
+            "All headings, quick summaries, key insights, action items, notable moments, and any other summary content must be in English.",
+            "Keep names, brand names, and technical terms accurate.",
             emojiStyleInstruction(),
-            `Write the response in ${responseLanguage(input.language)}.`
+            "Do not output Chinese or automatically choose the response language."
           ].join(" ")
       },
       {
