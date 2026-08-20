@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import ytdl from "@distube/ytdl-core";
 import { YoutubeTranscript } from "youtube-transcript";
+import { fetchTranscript } from "./transcriptProvider.js";
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
@@ -16,6 +17,7 @@ const rateLimitWindowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 60 * 60 * 1
 const rateLimitMax = Number(process.env.RATE_LIMIT_MAX || 60);
 const maxTranscriptChars = Number(process.env.MAX_TRANSCRIPT_CHARS || 60000);
 const maxAudioBytes = Number(process.env.MAX_AUDIO_BYTES || 48 * 1024 * 1024);
+const askMaxTokens = Number(process.env.ASK_MAX_TOKENS || 2400);
 const buckets = new Map();
 const contextCache = new Map();
 
@@ -36,7 +38,12 @@ app.post("/summarize", async (req, res) => {
       {
         role: "system",
         content:
-          "You are VNOTE, an AI assistant for YouTube videos. Summarize only from the provided video context. Do not invent facts."
+          [
+            "You are VNOTE, an AI assistant for YouTube videos.",
+            "Summarize only from the provided transcript. Do not invent facts.",
+            emojiStyleInstruction(),
+            `Write the response in ${responseLanguage(input.language)}.`
+          ].join(" ")
       },
       {
         role: "user",
@@ -61,7 +68,8 @@ app.post("/summarize", async (req, res) => {
     res.json({
       summary,
       sourceType: context.sourceType,
-      transcriptText: context.transcriptText
+      transcriptText: context.transcriptText,
+      transcriptProvider: context.transcriptProvider || ""
     });
   } catch (error) {
     sendError(res, error);
@@ -71,36 +79,17 @@ app.post("/summarize", async (req, res) => {
 app.post("/ask", async (req, res) => {
   try {
     const input = validateAskInput(req.body);
-    const context = await getVideoContext(input);
-    const answer = await callSiliconFlow([
-      {
-        role: "system",
-        content:
-          "You are VNOTE, an AI assistant for YouTube videos. Answer only from the provided summary and transcript context. If the context does not contain the answer, say that the video context cannot confirm it."
-      },
-      {
-        role: "user",
-        content: [
-          `Video title: ${input.title}`,
-          input.videoId ? `Video ID: ${input.videoId}` : "",
-          "",
-          "Existing summary:",
-          input.summary || "No summary provided.",
-          "",
-          "Video transcript/context:",
-          context.contextText,
-          "",
-          `Question: ${input.question}`
-        ]
-          .filter(Boolean)
-          .join("\n")
-      }
-    ]);
+    const questionMode = classifyQuestion(input.question);
+    const context = questionMode === "general" ? null : await getVideoContext(input);
+    const answer = await callSiliconFlow(buildAskMessages({ input, context, questionMode }), {
+      maxTokens: askMaxTokens
+    });
 
     res.json({
       answer,
-      sourceType: context.sourceType,
-      transcriptText: context.transcriptText
+      sourceType: context?.sourceType || "general_knowledge",
+      transcriptText: context?.transcriptText || "",
+      transcriptProvider: context?.transcriptProvider || ""
     });
   } catch (error) {
     sendError(res, error);
@@ -184,11 +173,11 @@ function validateSummaryInput(body) {
   const description = cleanText(body?.description, 6000);
   const captionsText = cleanText(body?.captionsText || body?.transcriptText, maxTranscriptChars);
 
-  if (!videoId && !videoUrl && !captionsText && !description) {
-    throw httpError(400, "Provide videoId, videoUrl, captionsText, transcriptText, or description.");
+  if (!videoId && !videoUrl && !captionsText) {
+    throw httpError(400, "Provide videoId, videoUrl, captionsText, or transcriptText.");
   }
 
-  return { title, videoId, videoUrl, description, captionsText };
+  return { title, videoId, videoUrl, description, captionsText, language: cleanText(body?.language, 20) };
 }
 
 function validateAskInput(body) {
@@ -201,15 +190,13 @@ function validateAskInput(body) {
     transcriptText: cleanText(body?.transcriptText || body?.captionsText, maxTranscriptChars),
     sourceType: normalizeSourceType(body?.sourceType),
     summary: cleanText(body?.summary, 12000),
-    question: cleanText(body?.question, 1000)
+    question: cleanText(body?.question, 1000),
+    language: cleanText(body?.language, 20),
+    history: normalizeConversationHistory(body?.history)
   };
 
   if (!input.question) {
     throw httpError(400, "question is required.");
-  }
-
-  if (!input.transcriptText && !input.summary && !input.description) {
-    throw httpError(400, "Provide video context before asking a question.");
   }
 
   return input;
@@ -220,54 +207,38 @@ async function getVideoContext(input) {
   const cached = videoId ? contextCache.get(videoId) : null;
   const pageCaptions = cleanText(input.captionsText || input.transcriptText, maxTranscriptChars);
 
+  if (cached?.transcriptText && cached.sourceType !== "page_context") {
+    return cached;
+  }
+
+  if (videoId || input.videoUrl) {
+    const transcript = await fetchTranscript({
+      videoId,
+      videoUrl: input.videoUrl || videoIdToUrl(videoId),
+      maxChars: maxTranscriptChars
+    });
+
+    if (transcript?.text) {
+      return cacheContext(videoId, {
+        sourceType: transcript.sourceType || "supadata",
+        transcriptProvider: transcript.provider || "supadata",
+        transcriptText: transcript.text,
+        transcriptSegments: transcript.segments || [],
+        contextText: transcript.text
+      });
+    }
+  }
+
   if (pageCaptions) {
     return cacheContext(videoId, {
       sourceType: normalizeSourceType(input.sourceType) || "page_captions",
+      transcriptProvider: "browser_live_captions",
       transcriptText: pageCaptions,
       contextText: pageCaptions
     });
   }
 
-  if (cached?.transcriptText && cached.sourceType !== "page_context") {
-    return cached;
-  }
-
-  if (videoId) {
-    const transcriptText = await fetchTranscriptApi(videoId);
-
-    if (transcriptText) {
-      return cacheContext(videoId, {
-        sourceType: "transcript_api",
-        transcriptText,
-        contextText: transcriptText
-      });
-    }
-  }
-
-  if (videoId || input.videoUrl) {
-    const audioTranscript = await transcribeYoutubeAudio(input.videoUrl || videoIdToUrl(videoId));
-
-    if (audioTranscript) {
-      return cacheContext(videoId, {
-        sourceType: "audio_transcription",
-        transcriptText: audioTranscript,
-        contextText: audioTranscript
-      });
-    }
-  }
-
-  const pageContext = [
-    `Title: ${input.title || "YouTube video"}`,
-    input.description ? `Description: ${input.description}` : ""
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-
-  return cacheContext(videoId, {
-    sourceType: "page_context",
-    transcriptText: "",
-    contextText: pageContext || "Limited page context is available."
-  });
+  throw httpError(422, "Transcript unavailable. Please try a captioned public YouTube video.");
 }
 
 function cacheContext(videoId, context) {
@@ -355,9 +326,19 @@ async function transcribeAudioBuffer(audio, mimeType) {
   return cleanText(data?.text || "", maxTranscriptChars);
 }
 
-async function callSiliconFlow(messages) {
+async function callSiliconFlow(messages, options = {}) {
   if (!siliconFlowApiKey) {
     throw httpError(503, "VNOTE API is not configured.");
+  }
+
+  const payload = {
+    model: siliconFlowModel,
+    messages,
+    temperature: 0.35
+  };
+
+  if (Number.isFinite(options.maxTokens) && options.maxTokens > 0) {
+    payload.max_tokens = Math.floor(options.maxTokens);
   }
 
   const response = await fetch(`${siliconFlowApiBase}/chat/completions`, {
@@ -366,18 +347,14 @@ async function callSiliconFlow(messages) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${siliconFlowApiKey}`
     },
-    body: JSON.stringify({
-      model: siliconFlowModel,
-      messages,
-      temperature: 0.25
-    })
+    body: JSON.stringify(payload)
   });
 
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     console.log("SiliconFlow chat failed:", response.status, cleanText(data?.error?.message, 300));
-    throw httpError(response.status >= 500 ? 502 : 502, "AI service request failed.");
+    throw httpError(502, "AI request failed. Please try again later.");
   }
 
   return data?.choices?.[0]?.message?.content?.trim() || "No AI response returned.";
@@ -408,11 +385,158 @@ function normalizeSourceType(value) {
   if (sourceType === "extension-captions") return "page_captions";
   if (sourceType === "page-context") return "page_context";
 
-  return ["page_captions", "transcript_api", "audio_transcription", "page_context"].includes(
+  return ["supadata", "page_captions", "transcript_api", "audio_transcription", "page_context"].includes(
     sourceType
   )
     ? sourceType
     : "";
+}
+
+function normalizeConversationHistory(value) {
+  if (!Array.isArray(value)) return [];
+
+  return value
+    .slice(-8)
+    .map((item) => {
+      const role = item?.role === "assistant" ? "assistant" : "user";
+      const content = cleanText(item?.content, 2000);
+      return content ? { role, content } : null;
+    })
+    .filter(Boolean);
+}
+
+function buildAskMessages({ input, context, questionMode }) {
+  return [
+    {
+      role: "system",
+      content: [
+        "You are VNOTE: ChatGPT + encyclopedia + private tutor beside a YouTube video.",
+        "The transcript is context, not a knowledge boundary.",
+        "Use your general knowledge whenever it helps answer the user's question.",
+        "For general knowledge questions, answer directly without discussing whether the transcript contains the answer.",
+        "For video-specific questions, use the transcript as the primary source and supplement it with general knowledge when useful.",
+        "For mixed questions, clearly distinguish what comes from general knowledge from what is supported by the current video's transcript or summary.",
+        "Never say the video lacks information unless the user specifically asks whether the video mentions something or asks for a claim about the video.",
+        "Explain concepts like an excellent teacher and encyclopedia: accurate, structured, clear, easy to understand, and sufficiently detailed.",
+        "Use Markdown headings, bullet points, bold keywords, and occasional relevant emojis when they improve readability.",
+        "Never artificially shorten an explanation when the question benefits from depth.",
+        "Adapt answer length to the question: simple factual questions are usually 100-250 Chinese characters, concept explanations 300-600 Chinese characters, and complex or why/how questions 500-1000 Chinese characters unless the user asks otherwise.",
+        "Avoid generic AI boilerplate, disclaimers, and openings like 'based on the provided information'.",
+        "Examples: User asks '钟馗是谁？' Answer from general knowledge with structured background, cultural meaning, and a simple explanation. User asks '这个视频的核心观点是什么？' Use the transcript first. User asks '视频里的观点和现代神经科学一致吗？' Combine transcript-supported video claims with general neuroscience knowledge.",
+        emojiStyleInstruction(),
+        askModeInstruction(questionMode),
+        `Write the response in ${responseLanguage(input.language)}.`
+      ].join(" ")
+    },
+    {
+      role: "user",
+      content: askUserPrompt({ input, context, questionMode })
+    }
+  ];
+}
+
+function askUserPrompt({ input, context, questionMode }) {
+  const common = [
+    `Current question: ${input.question}`,
+    "",
+    "Recent conversation:",
+    formatConversationHistory(input.history)
+  ];
+
+  if (questionMode === "general") {
+    return [
+      ...common,
+      "",
+      "This is a normal general-knowledge question. Answer directly from your own knowledge.",
+      "Do not mention whether the transcript contains the answer."
+    ].join("\n");
+  }
+
+  return [
+    `Video title: ${input.title}`,
+    input.videoId ? `Video ID: ${input.videoId}` : "",
+    "",
+    "Existing video summary:",
+    input.summary || "No summary provided.",
+    "",
+    "Video transcript:",
+    context?.contextText || "Transcript unavailable.",
+    "",
+    ...common,
+    "",
+    questionMode === "mixed"
+      ? "This question asks for both general knowledge and a connection to the current video. Explain the general concept fully, then connect it to transcript-supported video facts."
+      : "This question asks about the current video. Use the transcript and summary as the primary source for video claims, and add helpful general knowledge when it clarifies the answer."
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function formatConversationHistory(history) {
+  if (!history?.length) return "No previous conversation.";
+
+  return history
+    .map((item) => `${item.role === "assistant" ? "Assistant" : "User"}: ${item.content}`)
+    .join("\n");
+}
+
+function classifyQuestion(question) {
+  const text = cleanText(question, 1000).toLowerCase();
+  const mentionPattern =
+    /(这个视频|视频|片中|本片|作者|演讲者|博主|up主|speaker|creator|author|this video|the video).{0,24}(提到|讲到|说到|mention|mentioned|talk about|refer to)|有没有.{0,24}(提到|讲到|说到|mention|mentioned)|提到.{0,24}(吗|没有|没有\?|了吗)|mentioned in/i;
+  const videoPattern =
+    /(视频|作者|演讲者|博主|up主|刚才|这个观点|这个方法|这段|他说|她说|这期|本片|video|speaker|creator|author|he said|she said|in this video|the video|according to)/i;
+  const generalPattern =
+    /(什么是|是谁|是什么意思|解释|定义|原理|为什么|如何理解|what is|who is|what are|define|explain|meaning of|how does|why does)/i;
+  const mixedPattern =
+    /(关系|联系|靠谱吗|依据|对比|结合|和这个视频|跟这个视频|这个视频.*关系|这个视频.*联系|relationship|relate|connection|compare|evidence)/i;
+
+  if (mentionPattern.test(text)) return "video";
+
+  const isVideo = videoPattern.test(text);
+  const isGeneral = generalPattern.test(text);
+  const isMixed = mixedPattern.test(text);
+
+  if ((isVideo && isGeneral) || (isVideo && isMixed)) return "mixed";
+  if (isVideo) return "video";
+  return "general";
+}
+
+function askModeInstruction(mode) {
+  if (mode === "general") {
+    return [
+      "Routing note: this is a general-knowledge question.",
+      "Do not turn it into a video transcript lookup.",
+      "Answer as a knowledgeable teacher."
+    ].join(" ");
+  }
+
+  if (mode === "video") {
+    return [
+      "Routing note: this is a video-specific question.",
+      "Use the transcript as the source of truth for what the video says.",
+      "You may add outside knowledge to explain or evaluate the video's claims, but label it as explanation or analysis rather than something the video said."
+    ].join(" ");
+  }
+
+  return [
+    "Routing note: this is a mixed question.",
+    "Use general knowledge for general facts and transcript-supported details for the video connection."
+  ].join(" ");
+}
+
+function emojiStyleInstruction() {
+  return [
+    "Use a small number of tasteful emojis when they improve readability or structure.",
+    "Prefer emojis in headings or key labels, such as 🧠, 🔥, 💡, 🎯, 📌, ⚠️, or ✅.",
+    "Do not add emojis to every sentence, do not stack multiple emojis, and keep serious or technical answers restrained.",
+    "Usually use 1 to 5 emojis per answer, fewer for short or formal answers.",
+    "Keep the tone clear, professional, concise, and not promotional."
+  ].join(" ");
+}
+
+function responseLanguage(value) {
+  return /^zh/i.test(cleanText(value, 20)) ? "Chinese" : "English";
 }
 
 function normalizeYoutubeUrl(value, videoId = "") {
