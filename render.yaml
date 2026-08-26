@@ -15,6 +15,26 @@ services:
         value: https://api.siliconflow.cn/v1
       - key: SILICONFLOW_MODEL
         value: deepseek-ai/DeepSeek-V3.2
+      - key: TRANSCRIPT_PROVIDER
+        value: supadata
+      - key: SUPADATA_API_KEY
+        sync: false
+      - key: SUPADATA_API_BASE
+        value: https://api.supadata.ai/v1
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: FREE_SUMMARY_LIMIT
+        value: "20"
+      - key: FREE_ASK_LIMIT
+        value: "30"
+      - key: PRO_SUMMARY_LIMIT
+        value: "200"
+      - key: PRO_ASK_LIMIT
+        value: "300"
+      - key: VNOTE_ALLOWED_ORIGINS
+        value: http://127.0.0.1:8080,http://localhost:8080
       - key: RATE_LIMIT_WINDOW_MS
         value: "3600000"
       - key: RATE_LIMIT_MAX

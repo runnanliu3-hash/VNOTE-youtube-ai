@@ -8,6 +8,8 @@
   },
   "dependencies": {
     "@distube/ytdl-core": "^4.16.12",
+    "@paddle/paddle-node-sdk": "^3.10.0",
+    "@supabase/supabase-js": "^2.112.4",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "youtube-transcript": "^1.2.1"

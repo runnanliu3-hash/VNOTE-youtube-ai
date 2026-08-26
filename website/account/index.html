@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Account — VNOTE</title>
+    <link rel="stylesheet" href="../landing.css" />
+    <link rel="stylesheet" href="../auth.css" />
+  </head>
+  <body class="auth-page">
+    <header class="site-header" data-header>
+      <nav class="nav" aria-label="Main navigation">
+        <a class="brand" href="/" aria-label="VNOTE home">
+          <span class="brand-mark">V</span>
+          <span>VNOTE</span>
+        </a>
+        <div class="nav-links">
+          <a href="/#product">Product</a>
+          <a href="/#how">How it works</a>
+          <a href="/#pricing">Pricing</a>
+          <a href="/#faq">FAQ</a>
+        </div>
+        <button id="account-signout" class="nav-cta" type="button">Sign out</button>
+      </nav>
+    </header>
+
+    <main class="account-shell">
+      <section class="account-card">
+        <div class="account-avatar" id="avatar">V</div>
+        <p class="eyebrow">Account</p>
+        <h1>Profile</h1>
+        <p id="account-status">Loading account...</p>
+
+        <div class="account-grid">
+          <div class="account-panel">
+            <h3>Profile</h3>
+            <div class="account-row"><span>Name</span><strong id="profile-name">—</strong></div>
+            <div class="account-row"><span>Email</span><strong id="profile-email">—</strong></div>
+            <div class="account-row"><span>Plan</span><strong id="profile-plan">Free</strong></div>
+          </div>
+
+          <div class="account-panel">
+            <h3>Usage this month</h3>
+            <div class="usage-row">
+              <span>Video summaries</span>
+              <strong id="summary-usage">0 / 20</strong>
+            </div>
+            <div class="usage-bar"><i id="summary-bar" style="width: 0%"></i></div>
+            <div class="usage-row">
+              <span>Ask AI</span>
+              <strong id="ask-usage">0 / 30</strong>
+            </div>
+            <div class="usage-bar"><i id="ask-bar" style="width: 0%"></i></div>
+            <button id="upgrade-button" class="button button-primary" type="button" data-paddle-upgrade>Upgrade to Pro</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://cdn.paddle.com/paddle/v2/paddle.js"></script>
+    <script src="../pricing-config.js"></script>
+    <script src="../auth-config.js"></script>
+    <script src="../site-auth.js"></script>
+    <script src="./account.js"></script>
+  </body>
+</html>

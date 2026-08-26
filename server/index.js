@@ -2,7 +2,18 @@ import "dotenv/config";
 import express from "express";
 import ytdl from "@distube/ytdl-core";
 import { YoutubeTranscript } from "youtube-transcript";
+import { Environment, Paddle, WebhooksValidator } from "@paddle/paddle-node-sdk";
 import { fetchTranscript } from "./transcriptProvider.js";
+import { authenticateRequest } from "./auth.js";
+import { assertUsageAvailable, incrementUsage, publicProfile, refreshBillingCycle } from "./usage.js";
+import { recordPaddleTransaction, subscriptionSnapshot, updatePaddleEntitlement } from "./subscription.js";
+import { recordAiUsageEvent } from "./analytics.js";
+import {
+  PADDLE_API_KEY,
+  PADDLE_CLIENT_TOKEN,
+  PADDLE_ENVIRONMENT,
+  PADDLE_PRICE_ID
+} from "./config.js";
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
@@ -18,23 +29,64 @@ const rateLimitMax = Number(process.env.RATE_LIMIT_MAX || 60);
 const maxTranscriptChars = Number(process.env.MAX_TRANSCRIPT_CHARS || 60000);
 const maxAudioBytes = Number(process.env.MAX_AUDIO_BYTES || 48 * 1024 * 1024);
 const askMaxTokens = Number(process.env.ASK_MAX_TOKENS || 2400);
+const aiRequestTimeoutMs = Number(process.env.AI_REQUEST_TIMEOUT_MS || 85_000);
 const buckets = new Map();
 const contextCache = new Map();
+const paddle = PADDLE_API_KEY ? new Paddle(PADDLE_API_KEY, { environment: Environment.sandbox }) : null;
+const paddleWebhookValidator = new WebhooksValidator();
 
 app.disable("x-powered-by");
 app.use(cors);
 app.use(rateLimit);
+app.post("/api/paddle/webhook", express.raw({ type: "application/json", limit: "256kb" }), handlePaddleWebhook);
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || "512kb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "vnote-api" });
 });
 
-app.post("/summarize", async (req, res) => {
+app.get("/me", authenticateRequest, async (req, res, next) => {
   try {
+    const profile = await refreshBillingCycle(req.profile);
+    res.json({
+      profile: publicProfile(profile),
+      subscription: subscriptionSnapshot(profile)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/paddle/config", authenticateRequest, async (req, res, next) => {
+  try {
+    if (!paddle || !PADDLE_CLIENT_TOKEN || !PADDLE_PRICE_ID) {
+      throw httpError(503, "Paddle checkout is not configured.");
+    }
+
+    const profile = await refreshBillingCycle(req.profile);
+    res.json({
+      environment: PADDLE_ENVIRONMENT,
+      clientToken: PADDLE_CLIENT_TOKEN,
+      priceId: PADDLE_PRICE_ID,
+      customer: {
+        email: req.user.email || profile.email || ""
+      },
+      customData: {
+        user_id: req.user.id
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/summarize", authenticateRequest, async (req, res) => {
+  try {
+    const profile = await refreshBillingCycle(req.profile);
+    assertUsageAvailable(profile, "summary");
     const input = validateSummaryInput(req.body);
     const context = await getVideoContext(input);
-    const summary = await callSiliconFlow([
+    const summaryResponse = await callSiliconFlow([
       {
         role: "system",
         content:
@@ -67,32 +119,62 @@ app.post("/summarize", async (req, res) => {
           .join("\n")
       }
     ]);
+    const summary = summaryResponse.content;
+    await recordAiUsageEvent({
+      userId: profile.id,
+      requestType: "summary",
+      model: summaryResponse.model,
+      usage: summaryResponse.usage,
+      transcriptSource: context.sourceType,
+      transcriptRequested: context.transcriptRequested,
+      transcriptSuccess: context.transcriptSuccess,
+      videoId: input.videoId || extractVideoId(input.videoUrl),
+      success: true
+    });
+    const updatedProfile = await incrementUsage(profile.id, "summary");
 
     res.json({
       summary,
       sourceType: context.sourceType,
       transcriptText: context.transcriptText,
-      transcriptProvider: context.transcriptProvider || ""
+      transcriptProvider: context.transcriptProvider || "",
+      profile: publicProfile(updatedProfile)
     });
   } catch (error) {
     sendError(res, error);
   }
 });
 
-app.post("/ask", async (req, res) => {
+app.post("/ask", authenticateRequest, async (req, res) => {
   try {
+    const profile = await refreshBillingCycle(req.profile);
+    assertUsageAvailable(profile, "ask");
     const input = validateAskInput(req.body);
     const questionMode = classifyQuestion(input.question);
     const context = questionMode === "general" ? null : await getVideoContext(input);
-    const answer = await callSiliconFlow(buildAskMessages({ input, context, questionMode }), {
+    const answerResponse = await callSiliconFlow(buildAskMessages({ input, context, questionMode }), {
       maxTokens: askMaxTokens
     });
+    const answer = answerResponse.content;
+    await recordAiUsageEvent({
+      userId: profile.id,
+      requestType: "ask",
+      model: answerResponse.model,
+      usage: answerResponse.usage,
+      transcriptSource: context?.sourceType || "general_knowledge",
+      transcriptRequested: Boolean(context),
+      transcriptSuccess: context ? Boolean(context.transcriptText) : null,
+      videoId: input.videoId || extractVideoId(input.videoUrl),
+      success: true
+    });
+    const updatedProfile = await incrementUsage(profile.id, "ask");
 
     res.json({
       answer,
       sourceType: context?.sourceType || "general_knowledge",
       transcriptText: context?.transcriptText || "",
-      transcriptProvider: context?.transcriptProvider || ""
+      transcriptProvider: context?.transcriptProvider || "",
+      profile: publicProfile(updatedProfile)
     });
   } catch (error) {
     sendError(res, error);
@@ -100,6 +182,10 @@ app.post("/ask", async (req, res) => {
 });
 
 app.use((error, _req, res, _next) => {
+  if (error?.statusCode) {
+    return sendError(res, error);
+  }
+
   if (error?.type === "entity.too.large") {
     return res.status(413).json({ error: "Request body is too large." });
   }
@@ -135,7 +221,7 @@ function cors(req, res, next) {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Max-Age", "86400");
 
   if (req.method === "OPTIONS") return res.sendStatus(204);
@@ -167,6 +253,70 @@ function rateLimit(req, res, next) {
   }
 
   return next();
+}
+
+async function handlePaddleWebhook(req, res) {
+  try {
+    const signature = req.headers["paddle-signature"]?.toString() || "";
+    const rawBody = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : String(req.body || "");
+    const webhookSecret = process.env.PADDLE_WEBHOOK_SECRET || "";
+
+    if (!webhookSecret || !signature || !rawBody) {
+      return res.status(401).json({ error: "Invalid Paddle webhook signature." });
+    }
+
+    const valid = await paddleWebhookValidator.isValidSignature(rawBody, webhookSecret, signature);
+    if (!valid) {
+      return res.status(401).json({ error: "Invalid Paddle webhook signature." });
+    }
+
+    const event = JSON.parse(rawBody);
+    await processPaddleEvent(event);
+    return res.json({ ok: true });
+  } catch (error) {
+    console.log("Paddle webhook failed:", safeLogMessage(error));
+    return res.status(400).json({ error: "Unable to process Paddle webhook." });
+  }
+}
+
+async function processPaddleEvent(event) {
+  const eventType = event?.event_type || event?.type || "";
+  const data = event?.data || {};
+
+  if (!["transaction.completed", "subscription.created", "subscription.updated", "subscription.canceled"].includes(eventType)) {
+    return;
+  }
+
+  const details = paddleSubscriptionDetails(eventType, data);
+
+  if (eventType === "transaction.completed") {
+    await recordPaddleTransaction(details);
+    return;
+  }
+
+  await updatePaddleEntitlement(details);
+  console.log("Paddle webhook processed:", eventType, {
+    userId: details.userId || "missing",
+    subscriptionId: details.subscriptionId || "missing",
+    status: details.subscriptionStatus || "missing"
+  });
+}
+
+function paddleSubscriptionDetails(eventType, data) {
+  const customData = data.custom_data || data.customData || {};
+  const subscriptionId =
+    data.subscription_id ||
+    data.subscriptionId ||
+    data.id ||
+    data.items?.[0]?.subscription_id ||
+    "";
+
+  return {
+    userId: customData.user_id || customData.userId || "",
+    customerId: data.customer_id || data.customerId || "",
+    subscriptionId,
+    subscriptionStatus: eventType === "transaction.completed" ? data.status : data.status
+  };
 }
 
 function validateSummaryInput(body) {
@@ -227,7 +377,9 @@ async function getVideoContext(input) {
         transcriptProvider: transcript.provider || "supadata",
         transcriptText: transcript.text,
         transcriptSegments: transcript.segments || [],
-        contextText: transcript.text
+        contextText: transcript.text,
+        transcriptRequested: true,
+        transcriptSuccess: true
       });
     }
   }
@@ -237,7 +389,9 @@ async function getVideoContext(input) {
       sourceType: normalizeSourceType(input.sourceType) || "page_captions",
       transcriptProvider: "browser_live_captions",
       transcriptText: pageCaptions,
-      contextText: pageCaptions
+      contextText: pageCaptions,
+      transcriptRequested: Boolean(videoId || input.videoUrl),
+      transcriptSuccess: true
     });
   }
 
@@ -344,14 +498,29 @@ async function callSiliconFlow(messages, options = {}) {
     payload.max_tokens = Math.floor(options.maxTokens);
   }
 
-  const response = await fetch(`${siliconFlowApiBase}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${siliconFlowApiKey}`
-    },
-    body: JSON.stringify(payload)
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), aiRequestTimeoutMs);
+  let response;
+
+  try {
+    response = await fetch(`${siliconFlowApiBase}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${siliconFlowApiKey}`
+      },
+      signal: controller.signal,
+      body: JSON.stringify(payload)
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw httpError(504, "AI request timed out. Please try again later.");
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   const data = await response.json().catch(() => ({}));
 
@@ -360,13 +529,17 @@ async function callSiliconFlow(messages, options = {}) {
     throw httpError(502, "AI request failed. Please try again later.");
   }
 
-  return data?.choices?.[0]?.message?.content?.trim() || "No AI response returned.";
+  return {
+    content: data?.choices?.[0]?.message?.content?.trim() || "No AI response returned.",
+    usage: data?.usage || null,
+    model: data?.model || siliconFlowModel
+  };
 }
 
 function sendError(res, error) {
   const status = Number(error?.statusCode || 500);
   const message = status >= 500 && status !== 503 ? "Server error." : error.message;
-  return res.status(status).json({ error: message });
+  return res.status(status).json({ error: message, code: error?.code || message });
 }
 
 function httpError(statusCode, message) {

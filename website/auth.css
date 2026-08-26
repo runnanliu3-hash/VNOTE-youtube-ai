@@ -1,0 +1,162 @@
+.auth-page {
+  min-height: 100svh;
+  background:
+    linear-gradient(180deg, rgba(246, 246, 244, 0.82), rgba(255, 255, 255, 0) 420px),
+    #fff;
+}
+
+.auth-shell {
+  width: min(100% - 40px, 440px);
+  margin: 0 auto;
+  padding: 92px 0;
+}
+
+.auth-card,
+.account-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 30px;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: var(--shadow);
+}
+
+.auth-card h1,
+.account-card h1 {
+  margin-bottom: 12px;
+  font-size: clamp(42px, 9vw, 64px);
+  line-height: 0.95;
+}
+
+.auth-form {
+  display: grid;
+  gap: 14px;
+  margin-top: 26px;
+}
+
+.auth-form label {
+  display: grid;
+  gap: 7px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 680;
+}
+
+.auth-form input {
+  width: 100%;
+  min-height: 46px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 0 13px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 22px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+  content: "";
+}
+
+.auth-error {
+  min-height: 22px;
+  margin: 14px 0 0;
+  color: #b42318;
+  font-size: 14px;
+}
+
+.auth-muted {
+  margin: 18px 0 0;
+  font-size: 14px;
+}
+
+.account-shell {
+  width: min(100% - 40px, 860px);
+  margin: 0 auto;
+  padding: 92px 0;
+}
+
+.account-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  margin-top: 24px;
+}
+
+.account-panel {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+}
+
+.account-row,
+.usage-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  border-bottom: 1px solid var(--line);
+  padding: 13px 0;
+}
+
+.account-row span,
+.usage-row span {
+  color: var(--muted);
+}
+
+.usage-bar {
+  overflow: hidden;
+  height: 8px;
+  margin-top: 8px;
+  border-radius: 999px;
+  background: #ededeb;
+}
+
+.usage-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ink);
+}
+
+.account-avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: #fff;
+  font-weight: 760;
+  display: grid;
+  place-items: center;
+}
+
+.button[disabled] {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+@media (max-width: 700px) {
+  .auth-shell,
+  .account-shell {
+    width: min(100% - 28px, 860px);
+    padding: 72px 0;
+  }
+
+  .auth-card,
+  .account-card {
+    padding: 22px;
+  }
+
+  .account-grid {
+    grid-template-columns: 1fr;
+  }
+}
