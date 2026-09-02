@@ -1,15 +1,59 @@
-const publicConfig = window.VNOTE_PUBLIC_CONFIG || {};
-const supabasePublishableKey = publicConfig.supabasePublishableKey || publicConfig.supabaseAnonKey || "";
-const authClient =
-  window.supabase && publicConfig.supabaseUrl && supabasePublishableKey
-    ? window.supabase.createClient(publicConfig.supabaseUrl, supabasePublishableKey)
-    : null;
+const DEFAULT_API_BASE_URL = "https://vnote-api-clean.onrender.com";
+let publicConfig = {
+  apiBaseUrl: DEFAULT_API_BASE_URL,
+  ...(window.VNOTE_PUBLIC_CONFIG || {})
+};
+let authClient = null;
+const authInitPromise = initializeAuthClient();
 
 function authReady() {
   return Boolean(authClient);
 }
 
+async function ensureReady() {
+  await authInitPromise;
+  return authReady();
+}
+
+async function initializeAuthClient() {
+  publicConfig = await loadPublicConfig();
+  const supabasePublishableKey = publicConfig.supabasePublishableKey || publicConfig.supabaseAnonKey || "";
+
+  if (!window.supabase || !publicConfig.supabaseUrl || !supabasePublishableKey) {
+    return null;
+  }
+
+  authClient = window.supabase.createClient(publicConfig.supabaseUrl, supabasePublishableKey);
+  return authClient;
+}
+
+async function loadPublicConfig() {
+  const current = {
+    apiBaseUrl: DEFAULT_API_BASE_URL,
+    ...(window.VNOTE_PUBLIC_CONFIG || {}),
+    ...publicConfig
+  };
+  const hasSupabaseConfig = current.supabaseUrl && (current.supabasePublishableKey || current.supabaseAnonKey);
+
+  if (hasSupabaseConfig) return current;
+
+  try {
+    const response = await fetch(`${current.apiBaseUrl}/api/public-config`);
+    const remoteConfig = await response.json().catch(() => ({}));
+    if (!response.ok) return current;
+
+    return {
+      ...current,
+      ...remoteConfig,
+      apiBaseUrl: remoteConfig.apiBaseUrl || current.apiBaseUrl
+    };
+  } catch {
+    return current;
+  }
+}
+
 async function getSession() {
+  await ensureReady();
   if (!authClient) return null;
   const { data } = await authClient.auth.getSession();
   return data?.session || null;
@@ -21,6 +65,7 @@ async function getAccessToken() {
 }
 
 async function signOut() {
+  await ensureReady();
   if (!authClient) return;
   await authClient.auth.signOut();
   window.location.href = "/";
@@ -57,7 +102,7 @@ async function fetchPaddleConfig() {
 }
 
 async function openPaddleCheckout(button) {
-  if (!authClient) {
+  if (!(await ensureReady())) {
     throw new Error("Supabase public config is missing.");
   }
 
@@ -150,8 +195,11 @@ async function notifyExtensionSession() {
 }
 
 window.VNOTE_AUTH = {
-  client: authClient,
+  get client() {
+    return authClient;
+  },
   ready: authReady,
+  ensureReady,
   getSession,
   getAccessToken,
   signOut,
@@ -162,4 +210,4 @@ window.VNOTE_AUTH = {
   notifyExtensionSession
 };
 
-attachPaddleUpgradeButtons();
+authInitPromise.then(() => attachPaddleUpgradeButtons());

@@ -15,7 +15,7 @@ function width(id, used, limit) {
 }
 
 async function loadAccount() {
-  if (!auth?.ready()) {
+  if (!(await auth?.ensureReady?.())) {
     statusNode.textContent = "Supabase public config is missing.";
     return;
   }

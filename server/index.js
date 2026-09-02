@@ -12,7 +12,10 @@ import {
   PADDLE_API_KEY,
   PADDLE_CLIENT_TOKEN,
   PADDLE_ENVIRONMENT,
-  PADDLE_PRICE_ID
+  PADDLE_PRICE_ID,
+  SUPABASE_PUBLISHABLE_KEY,
+  SUPABASE_URL,
+  VNOTE_API_BASE_URL
 } from "./config.js";
 
 const app = express();
@@ -43,6 +46,14 @@ app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || "512kb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "vnote-api" });
+});
+
+app.get("/api/public-config", (req, res) => {
+  res.json({
+    apiBaseUrl: VNOTE_API_BASE_URL || requestBaseUrl(req),
+    supabaseUrl: SUPABASE_URL || "",
+    supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY || ""
+  });
 });
 
 app.get("/me", authenticateRequest, async (req, res, next) => {
@@ -757,4 +768,10 @@ function parseList(value) {
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function requestBaseUrl(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+  return host ? `${proto}://${host}` : "";
 }
