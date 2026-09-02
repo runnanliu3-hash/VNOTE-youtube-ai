@@ -1,5 +1,5 @@
 import { DEFAULT_PROFILE } from "./config.js";
-import { getSupabaseAdmin, isDatabaseConfigured } from "./db.js";
+import { getSupabaseAdmin, isDatabaseConfigured, supabaseAdminRest } from "./db.js";
 
 export function requireAuthConfigured() {
   if (!isDatabaseConfigured()) {
@@ -24,6 +24,7 @@ export async function authenticateRequest(req, _res, next) {
     const { data, error } = await supabase.auth.getUser(token);
 
     if (error || !data?.user) {
+      logSupabaseError("auth.getUser", error);
       const authError = new Error("Authentication required");
       authError.statusCode = 401;
       throw authError;
@@ -50,9 +51,9 @@ export async function ensureProfile(user) {
     .maybeSingle();
 
   if (loadError) {
-    const dbError = new Error("Unable to load user profile.");
-    dbError.statusCode = 500;
-    throw dbError;
+    logSupabaseError("profiles.select", loadError);
+    const fallbackProfile = await loadProfileViaRest(user.id);
+    if (fallbackProfile) return fallbackProfile;
   }
 
   if (existing) return existing;
@@ -66,22 +67,62 @@ export async function ensureProfile(user) {
     ...DEFAULT_PROFILE
   };
 
-  const { data, error } = await supabase
-    .from("profiles")
-    .insert(profile)
-    .select("*")
-    .single();
-
-  if (error) {
-    const dbError = new Error("Unable to load user profile.");
-    dbError.statusCode = 500;
-    throw dbError;
-  }
-
-  return data;
+  return createProfileViaRest(profile);
 }
 
 function getBearerToken(value) {
   const match = String(value || "").match(/^Bearer\s+(.+)$/i);
   return match?.[1]?.trim() || "";
+}
+
+function logSupabaseError(stage, error) {
+  if (!error) return;
+
+  console.log("Supabase auth/profile error:", {
+    stage,
+    status: error.status || null,
+    code: error.code || null,
+    message: safeErrorMessage(error.message)
+  });
+}
+
+function safeErrorMessage(value) {
+  return String(value || "unknown").replace(/Bearer\s+[A-Za-z0-9._-]+/g, "Bearer [redacted]").slice(0, 240);
+}
+
+async function loadProfileViaRest(userId) {
+  try {
+    const rows = await supabaseAdminRest(`profiles?select=*&id=eq.${encodeURIComponent(userId)}&limit=1`, {
+      method: "GET"
+    });
+    return Array.isArray(rows) && rows.length ? rows[0] : null;
+  } catch (error) {
+    logSupabaseError("profiles.rest_select", error);
+    return null;
+  }
+}
+
+async function createProfileViaRest(profile) {
+  try {
+    const rows = await supabaseAdminRest("profiles?select=*", {
+      method: "POST",
+      headers: {
+        Prefer: "return=representation"
+      },
+      body: JSON.stringify(profile)
+    });
+    if (Array.isArray(rows) && rows.length) return rows[0];
+    if (rows && !Array.isArray(rows)) return rows;
+  } catch (error) {
+    logSupabaseError("profiles.rest_insert", error);
+
+    if (String(error.code || "") === "23505") {
+      const existing = await loadProfileViaRest(profile.id);
+      if (existing) return existing;
+    }
+  }
+
+  const dbError = new Error("Unable to load user profile.");
+  dbError.statusCode = 500;
+  throw dbError;
 }

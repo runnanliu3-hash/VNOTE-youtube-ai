@@ -34,6 +34,39 @@ export function getSupabaseAdmin() {
   return adminClient;
 }
 
+export async function supabaseAdminRest(path, options = {}) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error("Supabase is not configured.");
+  }
+
+  if (!isLikelyServiceRoleKey(SUPABASE_SERVICE_ROLE_KEY)) {
+    throw new Error("Supabase service role key is not configured.");
+  }
+
+  const apiKey = String(SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const headers = new Headers(options.headers || {});
+  headers.set("apikey", apiKey);
+  headers.set("Content-Type", headers.get("Content-Type") || "application/json");
+
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${path.replace(/^\/+/, "")}`, {
+    ...options,
+    headers
+  });
+
+  const text = await response.text();
+  const data = text ? safeJsonParse(text) : null;
+
+  if (!response.ok) {
+    const error = new Error(data?.message || data?.error || `Supabase REST request failed with ${response.status}`);
+    error.status = response.status;
+    error.code = data?.code || null;
+    error.details = data?.details || null;
+    throw error;
+  }
+
+  return data;
+}
+
 function isLikelyServiceRoleKey(value) {
   const key = String(value || "").trim();
   if (!key || key.startsWith("sb_publishable_")) return false;
@@ -73,6 +106,14 @@ function decodeJwtPayload(value) {
     const normalized = parts[1].replace(/-/g, "+").replace(/_/g, "/");
     const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
     return JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function safeJsonParse(value) {
+  try {
+    return JSON.parse(value);
   } catch {
     return null;
   }
